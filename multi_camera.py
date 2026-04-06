@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-import os
-os.environ["ULTRALYTICS_OFFLINE"] = "1"
-os.environ["TRANSFORMERS_OFFLINE"] = "1"
-os.environ["HF_DATASETS_OFFLINE"] = "1"
+from __future__ import annotations
 """
 Multi-Camera Safety Pipeline v2
 =================================
@@ -18,8 +15,10 @@ Usage:
 Requires: ultralytics, torch, torchvision, scipy, requests, opencv-python,
           transformers, numpy, Pillow
 """
-
-from __future__ import annotations
+import os
+os.environ["ULTRALYTICS_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+os.environ["HF_DATASETS_OFFLINE"] = "1"
 
 import argparse
 import base64
@@ -29,6 +28,7 @@ import sys
 import socket
 import time
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
 import platform
 from collections import OrderedDict
@@ -54,9 +54,9 @@ log = logging.getLogger("pipeline")
 # ===============================================================
 
 # Models
-YOLO_MODEL_PATH   = "/home/autonex/Desktop/FINSAFE/main/models/yolov8m_fp16.engine"
-VIT_MODEL_PATH    = "/home/autonex/Desktop/FINSAFE/main/models/vit_helmet_fp16.engine"
-LADDER_MODEL_PATH = "/home/autonex/Desktop/FINSAFE/main/models/customyolobest_fp16.engine"
+YOLO_MODEL_PATH   = "/home/autonex/Autonex_Vigil/models/yolov8m_fp16.engine"
+VIT_MODEL_PATH    = "/home/autonex/Autonex_Vigil/models/vit_helmet_fp32.engine"
+LADDER_MODEL_PATH = "/home/autonex/Autonex_Vigil/models/customyolobest_fp16.engine"
 
 # Dashboard API
 API_BASE_URL = "https://thermax-safety.autonexai360.com"
@@ -72,7 +72,7 @@ CAMERA_IDS = [
 
 # RTSP streams
 CAMERAS = [
-    {"id_idx": 0, "url": "rtsp://admin:Autonex$2025@192.168.0.100:554/cam/realmonitor?channel=1&subtype=0", "name": "Cam-100"},
+    {"id_idx": 0, "url": "rtsp://admin:Autonex$2025@192.168.0.204:554/cam/realmonitor?channel=1&subtype=0", "name": "Cam-100"},
     {"id_idx": 1, "url": "rtsp://admin:Autonex$2025@192.168.0.102:554/cam/realmonitor?channel=1&subtype=0", "name": "Cam-102"},
     {"id_idx": 2, "url": "rtsp://admin:Autonex$2025@192.168.0.117:554/Streaming/Channels/101", "name": "Cam-117"},
 ]
@@ -82,16 +82,17 @@ CAMERAS = [
 # Cameras without a mapping will have no speaker
 ESP32_CAMERA_MAP = {
     "Cam-100": "192.168.0.62",
-    # "Cam-102": "192.168.10.3",   # uncomment when you have more speakers
-    # "Cam-117": "192.168.10.4",
+    "Cam-102": "192.168.0.62",
+    # "Cam-117": "192.168.0.62",
 }
-ESP32_PORT = 5000
-SOUND_MAP  = {"NO_HELMET": "PLAY:1", "CRANE": "PLAY:2", "HEIGHT_HARNESS": "PLAY:3"}
+ESP32_PORT           = 5000
+SOUND_MAP            = {"NO_HELMET": "PLAY:1", "CRANE": "PLAY:2", "HEIGHT_HARNESS": "PLAY:3"}
+ALERT_CLIP_DURATION  = 4   # seconds — ESP32 sends OK immediately, so we sleep for clip length
 
 # Priority order: higher index = higher priority (played first)
 SOUND_PRIORITY = ["NO_HELMET", "HEIGHT_HARNESS", "CRANE"]
 # Detection thresholds
-PERSON_CONF     = 0.55
+PERSON_CONF     = 0.25
 VEHICLE_CONF    = 0.40
 HELMET_CONF_MIN = 0.75
 PERSON_CLASS    = 0
@@ -114,6 +115,10 @@ MIN_CROP_WIDTH   = 25
 MIN_ASPECT_RATIO = 1.0
 MAX_ASPECT_RATIO = 5.5
 MIN_EDGE_DENSITY = 0.03
+
+# Helmet classification guards
+HEAD_MARGIN       = 30   # px — skip helmet if top of bbox is within this many px of frame top
+MIN_HELMET_CROP_H = 80   # px — skip helmet if person crop height is smaller than this
 
 # Pan detection
 PAN_THRESHOLD       = 3.0
@@ -182,6 +187,77 @@ def api_send_violation(annotated_frame, camera_id, total_people, detections):
             log.warning("[API] %s", e)
     threading.Thread(target=_post, daemon=True).start()
 
+VIOLATIONS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "violations")
+os.makedirs(VIOLATIONS_DIR, exist_ok=True)
+
+def save_violation_image(annotated_frame, cam_name, detections):
+    ts   = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
+    tags = "_".join(sorted({d["type"] for d in detections}))
+    name = f"{cam_name}_{ts}_{tags}.jpg"
+    path = os.path.join(VIOLATIONS_DIR, name)
+    cv2.imwrite(path, annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    log.info("[SAVE] %s", path)
+
+# ── MJPEG stream server ────────────────────────────────────────────────────────
+_mjpeg_frames: dict[str, bytes] = {}   # cam_name -> latest JPEG bytes
+_mjpeg_lock   = threading.Lock()
+
+def _mjpeg_update(cam_name: str, frame):
+    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 60])
+    if ok:
+        with _mjpeg_lock:
+            _mjpeg_frames[cam_name] = buf.tobytes()
+
+class _MJPEGHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_): pass   # silence access logs
+    def do_GET(self):
+        cam = self.path.lstrip("/")
+        if not cam:
+            # index page — wait up to 8s for at least one camera to appear
+            for _ in range(16):
+                with _mjpeg_lock:
+                    names = list(_mjpeg_frames.keys())
+                if names:
+                    break
+                time.sleep(0.5)
+            body = "<html><head><meta http-equiv='refresh' content='3'></head><body><h3>Live Streams</h3><ul>" + \
+                   "".join(f'<li><a href="/{n}">{n}</a></li>' for n in names) + \
+                   ("" if names else "<li>No streams yet — refreshing...</li>") + \
+                   "</ul></body></html>"
+            self.send_response(200); self.send_header("Content-Type","text/html")
+            self.end_headers(); self.wfile.write(body.encode()); return
+        # specific cam — wait up to 8s for first frame before giving up
+        for _ in range(16):
+            with _mjpeg_lock:
+                ready = cam in _mjpeg_frames
+            if ready:
+                break
+            time.sleep(0.5)
+        if cam not in _mjpeg_frames:
+            self.send_response(404); self.end_headers()
+            self.wfile.write(f"Camera '{cam}' not found or not yet streaming.".encode())
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.end_headers()
+        try:
+            while True:
+                with _mjpeg_lock:
+                    data = _mjpeg_frames.get(cam)
+                if data:
+                    self.wfile.write(
+                        b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + data + b"\r\n"
+                    )
+                time.sleep(0.04)   # ~25 fps cap
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+def start_mjpeg_server(port: int = 8080):
+    srv = ThreadingHTTPServer(("0.0.0.0", port), _MJPEGHandler)
+    t   = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    log.info("[MJPEG] Streaming at http://0.0.0.0:%d/<cam-name>", port)
+
 def api_send_heartbeat(cam_metrics):
     if API_TOKEN == "paste-your-jwt-here":
         return
@@ -235,13 +311,18 @@ class FrameGrabber:
 
     def _loop(self):
         cap = None
+        _fail_streak = 0
         while self._running:
             if cap is None or not cap.isOpened():
                 if cap: cap.release()
                 cap = cv2.VideoCapture(self.url)
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 if not cap.isOpened():
-                    time.sleep(3); continue
+                    _fail_streak += 1
+                    # back off: 3s for first few failures, then 30s to reduce log spam
+                    time.sleep(3 if _fail_streak <= 3 else 30)
+                    continue
+                _fail_streak = 0
             ret, f = cap.read()
             if ret:
                 with self._lock: self._frame = f
@@ -294,10 +375,6 @@ class HelmetClassifier:
             self._engine = rt.deserialize_cuda_engine(engine_data)
         self._ctx = self._engine.create_execution_context()
 
-        # binding indices by name (engine built with input="pixel_values", output="logits")
-        self._in_idx  = self._engine.get_binding_index("pixel_values")
-        self._out_idx = self._engine.get_binding_index("logits")
-
         self.tf = transforms.Compose([
             transforms.Resize((224, 224)),
             transforms.ToTensor(),
@@ -315,13 +392,12 @@ class HelmetClassifier:
         if c.size == 0: return "helmet", 0.0
 
         img = Image.fromarray(cv2.cvtColor(c, cv2.COLOR_BGR2RGB))
-        inp = self.tf(img).unsqueeze(0).half().cuda()        # (1,3,224,224) fp16
-        out = torch.zeros(1, 2, dtype=torch.float16, device="cuda")
+        inp = self.tf(img).unsqueeze(0).float().cuda()       # (1,3,224,224) fp32
+        out = torch.zeros(1, 2, dtype=torch.float32, device="cuda")
 
-        bindings = [None, None]
-        bindings[self._in_idx]  = int(inp.data_ptr())
-        bindings[self._out_idx] = int(out.data_ptr())
-        self._ctx.execute_v2(bindings)
+        self._ctx.set_tensor_address("pixel_values", int(inp.data_ptr()))
+        self._ctx.set_tensor_address("logits",       int(out.data_ptr()))
+        self._ctx.execute_v2([int(inp.data_ptr()), int(out.data_ptr())])
 
         p = torch.softmax(out.float()[0], dim=0)
         i = int(p.argmax())
@@ -529,9 +605,11 @@ class SpeakerManager:
                         s.settimeout(5)
                         s.connect((ip, ESP32_PORT))
                         s.sendall((cmd + "\n").encode())
-                        s.recv(1024)  # wait for clip to finish
+                        s.recv(1024)  # ESP32 acks immediately; sleep below waits for clip
+                    log.info("[SPEAKER] %s played %s", cam_name, cmd)
                 except Exception as e:
-                    log.debug("[SPEAKER] %s %s: %s", cam_name, cmd, e)
+                    log.warning("[SPEAKER] %s %s FAILED: %s", cam_name, cmd, e)
+                time.sleep(ALERT_CLIP_DURATION)  # pace loop to clip length before next play
 
             # Loop back — will check if violations still active
 
@@ -728,13 +806,16 @@ def run(cam_configs, display=False):
             if not bboxes:
                 s.tracker.update([],[],pc)
                 gone = set(s.vstate.keys()) - set(s.tracker.tracks.keys())
-                for t in gone: s.vstate.pop(t,None)
-                if gone: spk.clear(s.cam_name)
-                if display and ladder_boxes:
-                    ann_l = annotate(frame, [], {}, vehicles, ladder_boxes)
-                    hud="%s|FPS:%.1f|P:0|V:%d|L:%d"%(s.cam_name,s.fps,len(vehicles),len(ladder_boxes))
-                    cv2.putText(ann_l,hud,(8,22),cv2.FONT_HERSHEY_SIMPLEX,0.5,(0,255,255),1)
+                for t in gone: s.vstate.pop(t, None)
+                # No people detected → no active violations → stop speaker immediately
+                spk.set_violations(s.cam_name, set())
+                ann_l = annotate(frame, [], {}, vehicles, ladder_boxes)
+                hud="%s|FPS:%.1f|P:0|V:%d|L:%d"%(s.cam_name,s.fps,len(vehicles),len(ladder_boxes))
+                cv2.putText(ann_l,hud,(8,22),cv2.FONT_HERSHEY_SIMPLEX,0.5,(0,255,255),1)
+                _mjpeg_update(s.cam_name, cv2.resize(ann_l,(640,480)))
+                if display:
                     cv2.imshow(s.cam_name, cv2.resize(ann_l,(640,480)))
+                    if cv2.waitKey(1) & 0xFF == ord('q'): break
                 continue
 
             # Re-ID embeddings
@@ -751,10 +832,16 @@ def run(cam_configs, display=False):
                 x1,y1,x2,y2 = bbox
                 prev = s.vstate.get(tid, {"helmet":"unknown","crane":False,"at_height":False,"sent":"none"})
 
-                # Helmet
-                hl, hconf = hc.classify(frame, x1, y1, x2, y2)
-                if hconf < HELMET_CONF_MIN:
-                    hl = prev.get("helmet","unknown")
+                # Helmet — skip if head likely outside frame or person too small/distant
+                H_frame = frame.shape[0]
+                head_visible = y1 >= HEAD_MARGIN and (y2 - y1) >= MIN_HELMET_CROP_H
+                if not head_visible:
+                    hl = prev.get("helmet", "unknown")
+                    hconf = 0.0
+                else:
+                    hl, hconf = hc.classify(frame, x1, y1, x2, y2)
+                    if hconf < HELMET_CONF_MIN:
+                        hl = prev.get("helmet", "unknown")
 
                 # Vehicle proximity
                 zone = False; gx=(x1+x2)//2; gy=y2
@@ -763,8 +850,8 @@ def run(cam_configs, display=False):
                     if vx1-m<=gx<=vx2+m and vy1-m<=gy<=vy2+m:
                         zone=True; break
 
-                # Height check: ladder-top-50% overlap OR elevation ratio
-                at_height = _person_at_height(bbox, ladder_boxes)
+                # Height detection silenced — unreliable, causes duplicate dashboard alerts
+                at_height = False
 
                 cur_key = "%s_%s_%s" % (hl, zone, at_height)
                 prev_key = prev.get("sent","none")
@@ -772,11 +859,11 @@ def run(cam_configs, display=False):
                 if cur_key != prev_key:
                     if hl == "no_helmet":
                         sev = "CRITICAL" if zone else "STANDARD"
-                        new_dets.append({"type":"NO_HELMET","severity":sev})
+                        new_dets.append({"type":"NO_HELMET","severity":sev,"boxId":tid})
                     if zone:
-                        new_dets.append({"type":"CRANE","severity":"CRITICAL"})
+                        new_dets.append({"type":"CRANE","severity":"CRITICAL","boxId":tid})
                     if at_height:
-                        new_dets.append({"type":"HEIGHT_HARNESS","severity":"STANDARD"})
+                        new_dets.append({"type":"HEIGHT_HARNESS","severity":"STANDARD","boxId":tid})
                     log.info("[%s] ID:%d -> helmet=%s crane=%s height=%s", s.cam_name, tid, hl, zone, at_height)
 
                 s.vstate[tid] = {"helmet":hl,"crane":zone,"at_height":at_height,"sent":cur_key}
@@ -797,16 +884,20 @@ def run(cam_configs, display=False):
             ann = annotate(frame, tr, s.vstate, vehicles, ladder_boxes)
             if new_dets:
                 api_send_violation(ann, s.cam_id, len(bboxes), new_dets)
+                save_violation_image(ann, s.cam_name, new_dets)
                 s.violations_sent += 1
 
             # Cleanup gone
             gone = set(s.vstate.keys()) - set(s.tracker.tracks.keys())
             for t in gone: s.vstate.pop(t,None)
 
+            # MJPEG live stream — always push annotated frame
+            hud = "%s|FPS:%.1f|P:%d|V:%d|L:%d" % (s.cam_name, s.fps, len(bboxes), len(vehicles), len(ladder_boxes))
+            cv2.putText(ann, hud, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+            _mjpeg_update(s.cam_name, cv2.resize(ann, (640, 480)))
+
             # Display
             if display:
-                hud="%s|FPS:%.1f|P:%d|V:%d|L:%d"%(s.cam_name,s.fps,len(bboxes),len(vehicles),len(ladder_boxes))
-                cv2.putText(ann,hud,(8,22),cv2.FONT_HERSHEY_SIMPLEX,0.5,(0,255,255),1)
                 cv2.imshow(s.cam_name, cv2.resize(ann,(640,480)))
 
             # Heartbeat
@@ -840,4 +931,5 @@ if __name__ == "__main__":
             cams.append({"id_idx":cam["id_idx"],"url":cam["url"],"name":cam["name"]+sfx})
 
     log.info("%d real x%d = %d streams", len(CAMERAS), a.multiply, len(cams))
+    start_mjpeg_server(port=8080)
     run(cams, a.display)

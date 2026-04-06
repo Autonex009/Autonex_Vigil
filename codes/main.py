@@ -169,8 +169,9 @@ def run(cam_configs, display=False):
                         if vx1-m<=gx<=vx2+m and vy1-m<=gy<=vy2+m:
                             zone=True; break
 
-                # Height: ladder-top-50% OR elevation ratio — only if HEIGHT_HARNESS enabled
-                at_height = person_at_height(bbox, ladder_boxes) if cam_cfg["HEIGHT_HARNESS"] else False
+                # Height detection silenced (accuracy too low) — keep False to avoid
+                # spurious re-triggers of other violations via cur_key changes
+                at_height = False
 
                 cur_key  = "%s_%s_%s" % (hl, zone, at_height)
                 prev_key = prev.get("sent", "none")

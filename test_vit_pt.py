@@ -9,12 +9,13 @@ from torchvision import transforms
 from transformers import ViTForImageClassification, ViTConfig
 from PIL import Image
 
-PT_PATH = "/home/autonex/Desktop/FINSAFE/main/models/vit_helmet_best.pt"
-IMG_DIR = "/home/autonex/Desktop/safe/safety/collected_ids"
+PT_PATH = "/home/autonex/Autonex_Vigil/models/vit_helmet_best.pt"
+IMG_DIR = "/home/autonex/Autonex_Vigil/collected_ids"
 LABELS  = {0: "helmet", 1: "no_helmet"}
 
 # ── Load model ─────────────────────────────────────────────────────────────────
 config = ViTConfig(num_labels=2)
+config._attn_implementation = "eager"
 model  = ViTForImageClassification(config)
 model.load_state_dict(torch.load(PT_PATH, map_location="cpu"))
 model.eval().cuda()

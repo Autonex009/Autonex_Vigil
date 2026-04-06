@@ -13,7 +13,7 @@ log = logging.getLogger("pipeline")
 
 
 class HelmetClassifier:
-    """TensorRT FP16 inference for ViT helmet classifier engine."""
+    """TensorRT FP32 inference for ViT helmet classifier engine."""
 
     _LABELS = {0: "helmet", 1: "no_helmet"}
 
@@ -28,9 +28,6 @@ class HelmetClassifier:
         with trt.Runtime(logger) as rt:
             self._engine = rt.deserialize_cuda_engine(engine_data)
         self._ctx = self._engine.create_execution_context()
-
-        self._in_idx  = self._engine.get_binding_index("pixel_values")
-        self._out_idx = self._engine.get_binding_index("logits")
 
         self.tf = transforms.Compose([
             transforms.Resize((224, 224)),
@@ -48,13 +45,12 @@ class HelmetClassifier:
         if c.size == 0: return "helmet", 0.0
 
         img = Image.fromarray(cv2.cvtColor(c, cv2.COLOR_BGR2RGB))
-        inp = self.tf(img).unsqueeze(0).half().cuda()
-        out = torch.zeros(1, 2, dtype=torch.float16, device="cuda")
+        inp = self.tf(img).unsqueeze(0).float().cuda()
+        out = torch.zeros(1, 2, dtype=torch.float32, device="cuda")
 
-        bindings = [None, None]
-        bindings[self._in_idx]  = int(inp.data_ptr())
-        bindings[self._out_idx] = int(out.data_ptr())
-        self._ctx.execute_v2(bindings)
+        self._ctx.set_tensor_address("pixel_values", int(inp.data_ptr()))
+        self._ctx.set_tensor_address("logits",       int(out.data_ptr()))
+        self._ctx.execute_v2([int(inp.data_ptr()), int(out.data_ptr())])
 
         p = torch.softmax(out.float()[0], dim=0)
         i = int(p.argmax())

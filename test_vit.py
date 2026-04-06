@@ -9,17 +9,15 @@ import tensorrt as trt
 from torchvision import transforms
 from PIL import Image
 
-ENGINE_PATH = "/home/autonex/Desktop/FINSAFE/main/models/vit_helmet_fp16.engine"
-IMG_DIR     = "/home/autonex/Desktop/safe/safety/collected_ids"
+ENGINE_PATH = "/home/autonex/Autonex_Vigil/models/vit_helmet_fp32.engine"
+IMG_DIR     = "/home/autonex/Autonex_Vigil/collected_ids"
 LABELS      = {0: "helmet", 1: "no_helmet"}
 
-# ── Load engine (same as detector.py) ─────────────────────────────────────────
+# ── Load engine (TensorRT 10 API) ─────────────────────────────────────────────
 logger = trt.Logger(trt.Logger.WARNING)
 with open(ENGINE_PATH, "rb") as f:
     engine = trt.Runtime(logger).deserialize_cuda_engine(f.read())
 ctx = engine.create_execution_context()
-in_idx  = engine.get_binding_index("pixel_values")
-out_idx = engine.get_binding_index("logits")
 
 tf = transforms.Compose([
     transforms.Resize((224, 224)),
@@ -31,13 +29,12 @@ def classify(img_path):
     if frame is None:
         return None, 0.0
     img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-    inp = tf(img).unsqueeze(0).half().cuda()
-    out = torch.zeros(1, 2, dtype=torch.float16, device="cuda")
-    bindings = [None, None]
-    bindings[in_idx]  = int(inp.data_ptr())
-    bindings[out_idx] = int(out.data_ptr())
-    ctx.execute_v2(bindings)
-    p = torch.softmax(out.float()[0], dim=0)
+    inp = tf(img).unsqueeze(0).float().cuda()
+    out = torch.zeros(1, 2, dtype=torch.float32, device="cuda")
+    ctx.set_tensor_address("pixel_values", int(inp.data_ptr()))
+    ctx.set_tensor_address("logits",       int(out.data_ptr()))
+    ctx.execute_v2([int(inp.data_ptr()), int(out.data_ptr())])
+    p = torch.softmax(out[0], dim=0)
     i = int(p.argmax())
     return LABELS[i], float(p[i])
 
