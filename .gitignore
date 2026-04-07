@@ -1,4 +1,7 @@
 *.pt
+*.onnx
+*.engine
+models/
 main/models/
 __pycache__/
 *.pyc
