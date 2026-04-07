@@ -10,9 +10,9 @@ os.environ["TRANSFORMERS_OFFLINE"] = "1"
 os.environ["HF_DATASETS_OFFLINE"] = "1"
 
 # ── Model paths ────────────────────────────────────────────────────────────────
-YOLO_MODEL_PATH   = "/home/autonex/Desktop/FINSAFE/main/models/yolov8m_fp16.engine"
-VIT_MODEL_PATH    = "/home/autonex/Desktop/FINSAFE/main/models/vit_helmet_fp16.engine"
-LADDER_MODEL_PATH = "/home/autonex/Desktop/FINSAFE/main/models/customyolobest_fp16.engine"
+YOLO_MODEL_PATH   = "/home/autonex/Autonex_Vigil/models/yolov8m_fp16.engine"
+VIT_MODEL_PATH    = "/home/autonex/Autonex_Vigil/models/vit_helmet_fp32.engine"
+LADDER_MODEL_PATH = "/home/autonex/Autonex_Vigil/models/customyolobest_fp16.engine"
 
 # ── Dashboard API ──────────────────────────────────────────────────────────────
 API_BASE_URL = "https://thermax-safety.autonexai360.com"
@@ -35,8 +35,8 @@ CAMERAS = [
 # ── ESP32 Speaker ──────────────────────────────────────────────────────────────
 ESP32_CAMERA_MAP = {
     "Cam-100":   "192.168.0.62",
-    "Cam-100-1": "192.168.0.62",
-    "Cam-100-2": "192.168.0.62",
+    #"Cam-100-1": "192.168.0.62",
+    #"Cam-100-2": "192.168.0.62",
     # "Cam-102": "192.168.10.3",
     # "Cam-117": "192.168.10.4",
 }
