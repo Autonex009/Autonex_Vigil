@@ -111,88 +111,89 @@ class _Esp32Session:
 
 class SpeakerManager:
     """
-    Per-camera speaker. Plays violation clips on repeat while violations are active.
-    Stops immediately when no violations remain (empty set passed to set_violations).
-    Queue depth <= 1: calling set_violations while playing just updates the active set.
-    Cameras without a SPEAKER_CAMERA_MAP entry are silently skipped.
+    Per-camera speaker with non-interrupting playback and a single-slot pending queue.
+
+    - A clip that has started playing is NEVER interrupted by a new violation.
+    - At most one clip can be pending (waiting to play). If a new violation arrives
+      while one is already pending, the higher-priority violation replaces it.
+    - Cameras without a SPEAKER_CAMERA_MAP / ESP32_CAMERA_MAP entry are silently skipped.
     """
 
     def __init__(self):
         self._sessions: dict[str, _SpeakerSession | _Esp32Session] = {}
-        self._cam_state: dict = {}   # cam_name -> {violations, playing, stop}
-        self._lock = threading.Lock()
+        self._pending:  dict[str, str | None] = {}   # at-most-one queued violation type
+        self._busy:     dict[str, bool]       = {}   # True while a clip is playing/sleeping
+        self._lock  = threading.Lock()
+        self._ready: dict[str, threading.Event] = {}  # signals worker that pending is set
 
         for cam_name, ip in SPEAKER_CAMERA_MAP.items():
-            sess = _SpeakerSession(ip)
-            self._sessions[cam_name] = sess
-            threading.Thread(target=sess.setup, daemon=True).start()
+            self._init_camera(cam_name, _SpeakerSession(ip))
 
         for cam_name, ip in ESP32_CAMERA_MAP.items():
-            sess = _Esp32Session(ip)
-            self._sessions[cam_name] = sess
-            threading.Thread(target=sess.setup, daemon=True).start()
+            self._init_camera(cam_name, _Esp32Session(ip))
+
+    def _init_camera(self, cam_name: str, sess):
+        self._sessions[cam_name] = sess
+        self._pending[cam_name]  = None
+        self._busy[cam_name]     = False
+        ev = threading.Event()
+        self._ready[cam_name]    = ev
+        threading.Thread(target=sess.setup, daemon=True).start()
+        threading.Thread(target=self._worker, args=(cam_name, sess, ev), daemon=True).start()
 
     def set_violations(self, cam_name: str, violation_types: set):
-        """Update active violations for a camera. Pass empty set to stop."""
+        """
+        Update active violations for a camera. Pass an empty set to cancel any
+        pending clip. Never interrupts the clip that is currently playing.
+        """
         if cam_name not in self._sessions:
             return
 
         with self._lock:
-            prev = self._cam_state.get(cam_name)
-
             if not violation_types:
-                if prev:
-                    prev["violations"] = set()
-                    prev["stop"]       = True
+                self._pending[cam_name] = None
                 return
 
-            if prev and prev["playing"]:
-                prev["violations"] = set(violation_types)
-                prev["stop"]       = False
-                return
+            best = max(
+                violation_types,
+                key=lambda v: SOUND_PRIORITY.index(v) if v in SOUND_PRIORITY else -1,
+            )
 
-            self._cam_state[cam_name] = {
-                "violations": set(violation_types),
-                "playing":    True,
-                "stop":       False,
-            }
+            prev     = self._pending[cam_name]
+            prev_pri = SOUND_PRIORITY.index(prev) if prev in SOUND_PRIORITY else -1
+            best_pri = SOUND_PRIORITY.index(best) if best in SOUND_PRIORITY else -1
 
-        sess = self._sessions[cam_name]
-        threading.Thread(target=self._play_loop, args=(cam_name, sess), daemon=True).start()
+            # Only replace the pending slot when the new item is equally or more urgent
+            if prev is None or best_pri >= prev_pri:
+                self._pending[cam_name] = best
+
+            # Wake the worker only when it is idle (busy means it will pick up
+            # pending itself after the current clip's sleep finishes)
+            if not self._busy[cam_name]:
+                self._ready[cam_name].set()
 
     def clear(self, cam_name: str):
-        """Immediately stop all alerts for this camera."""
+        """Cancel any pending clip and immediately stop the device's audio output."""
         with self._lock:
-            state = self._cam_state.get(cam_name)
-            if state:
-                state["violations"] = set()
-                state["stop"]       = True
+            self._pending[cam_name] = None
         sess = self._sessions.get(cam_name)
         if sess:
             sess.stop()
 
-    def _play_loop(self, cam_name: str, sess: _SpeakerSession):
+    def _worker(self, cam_name: str, sess, ev: threading.Event):
         while True:
-            with self._lock:
-                state = self._cam_state.get(cam_name)
-                if not state or state["stop"] or not state["violations"]:
-                    if state:
-                        state["playing"] = False
-                    return
-                active = sorted(
-                    state["violations"],
-                    key=lambda v: SOUND_PRIORITY.index(v) if v in SOUND_PRIORITY else -1,
-                    reverse=True,
-                )
+            ev.wait()   # idle until set_violations signals there is work
+            ev.clear()
 
-            for vtype in active:
+            while True:
                 with self._lock:
-                    state = self._cam_state.get(cam_name)
-                    if not state or state["stop"] or not state["violations"]:
-                        if state:
-                            state["playing"] = False
-                        return
+                    vtype = self._pending[cam_name]
+                    if vtype is None:
+                        self._busy[cam_name] = False
+                        break
+                    self._pending[cam_name] = None
+                    self._busy[cam_name]    = True
 
                 sess.play(vtype)
                 log.info("[SPEAKER] %s played %s", cam_name, vtype)
-                time.sleep(ALERT_CLIP_DURATION)
+                time.sleep(ALERT_CLIP_DURATION)   # wait for the full clip to finish
