@@ -1,4 +1,5 @@
-"""HTTP network speaker manager — queue depth <= 1, plays while violations active."""
+"""Speaker manager — supports HTTP network speakers and ESP32 TCP speakers."""
+import socket
 import threading
 import time
 import logging
@@ -6,9 +7,9 @@ import logging
 import requests
 
 from .config import (
-    SPEAKER_CAMERA_MAP, SPEAKER_USER, SPEAKER_PASS,
-    SPEAKER_VOLUME,
+    SPEAKER_CAMERA_MAP, SPEAKER_USER, SPEAKER_PASS, SPEAKER_VOLUME,
     SOUND_MAP, SOUND_PRIORITY, ALERT_CLIP_DURATION,
+    ESP32_CAMERA_MAP, ESP32_PORT, ESP32_SOUND_MAP,
 )
 
 log = logging.getLogger("pipeline")
@@ -40,8 +41,11 @@ class _SpeakerSession:
         except Exception as e:
             log.warning("[SPEAKER] Login error %s: %s", self.ip, e)
 
-    def play(self, filename: str):
-        """Play a WAV file already stored on the device."""
+    def play(self, vtype: str):
+        """Look up WAV filename for vtype and play it on the device."""
+        filename = SOUND_MAP.get(vtype)
+        if not filename:
+            return
         try:
             r = self._sess.get(
                 f"{self._base}/cgi-bin/incontrol.cgi",
@@ -79,6 +83,32 @@ class _SpeakerSession:
             log.warning("[SPEAKER] Stop error %s: %s", self.ip, e)
 
 
+class _Esp32Session:
+    """TCP socket speaker — sends PLAY:N commands to ESP32."""
+
+    def __init__(self, ip: str):
+        self.ip = ip
+
+    def setup(self):
+        log.info("[SPEAKER] ESP32 %s configured", self.ip)
+
+    def play(self, vtype: str):
+        cmd = ESP32_SOUND_MAP.get(vtype)
+        if not cmd:
+            return
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(5)
+                s.connect((self.ip, ESP32_PORT))
+                s.sendall((cmd + "\n").encode())
+                s.recv(1024)
+        except Exception as e:
+            log.debug("[SPEAKER] ESP32 %s %s: %s", self.ip, cmd, e)
+
+    def stop(self):
+        pass   # ESP32 clips are short — no stop needed
+
+
 class SpeakerManager:
     """
     Per-camera speaker. Plays violation clips on repeat while violations are active.
@@ -88,13 +118,17 @@ class SpeakerManager:
     """
 
     def __init__(self):
-        self._sessions: dict[str, _SpeakerSession] = {}
+        self._sessions: dict[str, _SpeakerSession | _Esp32Session] = {}
         self._cam_state: dict = {}   # cam_name -> {violations, playing, stop}
         self._lock = threading.Lock()
 
-        # Pre-login and upload WAVs for all mapped cameras
         for cam_name, ip in SPEAKER_CAMERA_MAP.items():
             sess = _SpeakerSession(ip)
+            self._sessions[cam_name] = sess
+            threading.Thread(target=sess.setup, daemon=True).start()
+
+        for cam_name, ip in ESP32_CAMERA_MAP.items():
+            sess = _Esp32Session(ip)
             self._sessions[cam_name] = sess
             threading.Thread(target=sess.setup, daemon=True).start()
 
@@ -159,10 +193,6 @@ class SpeakerManager:
                             state["playing"] = False
                         return
 
-                wav = SOUND_MAP.get(vtype)
-                if not wav:
-                    continue
-
-                sess.play(wav)
-                log.info("[SPEAKER] %s played %s (%s)", cam_name, wav, vtype)
+                sess.play(vtype)
+                log.info("[SPEAKER] %s played %s", cam_name, vtype)
                 time.sleep(ALERT_CLIP_DURATION)

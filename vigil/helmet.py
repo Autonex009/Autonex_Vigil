@@ -81,6 +81,11 @@ class HelmetClassifier:
         idx  = int(p.argmax())
         conf = float(p[idx])
 
+        predicted = self._LABELS[idx]
         if conf < HELMET_CONF_MIN:
+            # Low confidence — strict to flag, lenient to clear:
+            # if model says "helmet" and person was previously flagged, clear them
+            if predicted == "helmet" and prev_label == "no_helmet":
+                return "helmet", conf
             return prev_label, conf
-        return self._LABELS[idx], conf
+        return predicted, conf

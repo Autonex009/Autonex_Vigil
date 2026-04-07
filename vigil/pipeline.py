@@ -22,7 +22,7 @@ from .config import (
 from .grabber      import FrameGrabber
 from .tracker      import FeatureExtractor, HybridTracker
 from .helmet       import HelmetClassifier
-from .detector     import run_yolo, run_ladder, person_at_height, get_head_visibility
+from .detector     import run_yolo, run_ladder, person_at_height, get_pose_results
 from .pan          import PanDetector
 from .speaker      import SpeakerManager
 from .annotate     import annotate
@@ -35,9 +35,10 @@ log = logging.getLogger("pipeline")
 # ── per-camera state ──────────────────────────────────────────────────────────
 
 class CamState:
-    def __init__(self, cam_id: str, cam_name: str):
-        self.cam_id   = cam_id
-        self.cam_name = cam_name
+    def __init__(self, cam_id: str, cam_name: str, single_view: bool = False):
+        self.cam_id      = cam_id
+        self.cam_name    = cam_name
+        self.single_view = single_view   # if True, snap_ordinal never increments
         self.tracker  = HybridTracker()
         self.pan      = PanDetector()
         self.vstate: dict = {}   # tid -> {helmet, crane, at_height, sent}
@@ -47,6 +48,7 @@ class CamState:
         self.frame_count     = 0
         self.violations_sent = 0
         self.snap_ordinal    = 1   # increments each time camera pans to a new scene
+        self.viol_clear_ctr  = 0   # consecutive frames with no violation before stopping speaker
         self._ft = time.time(); self._fn = 0; self.fps = 0.0
 
     def tick_fps(self):
@@ -117,7 +119,7 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
         g.start()
         grabbers.append(g)
         cid = CAMERA_IDS[c["id_idx"]] if c["id_idx"] < len(CAMERA_IDS) else "cam-%d" % c["id_idx"]
-        states.append(CamState(cid, c["name"]))
+        states.append(CamState(cid, c["name"], single_view=c.get("single_view", False)))
 
     # MJPEG server for this process
     mjpeg.start(port=mjpeg_port)
@@ -150,11 +152,12 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
 
             # Snapshot request — dashboard wants current frame for zone drawing
             if poller.pop_snapshot_request(s.cam_id):
-                snap_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                existing_zones = poller.get_zones(s.cam_id)
+                snap_frame = annotate(frame, [], {}, [], zones=existing_zones or None)
                 api.send_snapshots([{
                     "cameraId": s.cam_id,
                     "views": [{"ordinal": s.snap_ordinal,
-                               "snapshot": api._frame_to_b64(snap_rgb)}],
+                               "snapshot": api._frame_to_b64(snap_frame)}],
                 }])
                 log.info("[%s] Snapshot sent (ordinal=%d, dashboard request)",
                          s.cam_name, s.snap_ordinal)
@@ -167,15 +170,17 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
                 s.tracker.tracks.clear()
                 s.vstate.clear()
                 spk.clear(s.cam_name)
-                s.snap_ordinal += 1
+                if not s.single_view:
+                    s.snap_ordinal += 1
                 # Send new reference frame so officer can update zone for new scene
                 cfg_now = poller.get(s.cam_id)
                 if cfg_now.get("ZONE_INTRUSION"):
-                    snap_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    existing_zones = poller.get_zones(s.cam_id)
+                    snap_frame = annotate(frame, [], {}, [], zones=existing_zones or None)
                     api.send_snapshots([{
                         "cameraId": s.cam_id,
                         "views": [{"ordinal": s.snap_ordinal,
-                                   "snapshot": api._frame_to_b64(snap_rgb)}],
+                                   "snapshot": api._frame_to_b64(snap_frame)}],
                     }])
                     log.info("[%s] New scene snapshot sent (ordinal=%d)",
                              s.cam_name, s.snap_ordinal)
@@ -205,7 +210,8 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
                     s.vstate.pop(t, None)
                 spk.set_violations(s.cam_name, set())
 
-                ann_l = annotate(frame, [], {}, vehicles, ladder_boxes)
+                _zones = poller.get_zones(s.cam_id) if cfg.get("ZONE_INTRUSION") else None
+                ann_l = annotate(frame, [], {}, vehicles, ladder_boxes, zones=_zones)
                 hud   = "%s|FPS:%.1f|P:0|V:%d|L:%d" % (
                     s.cam_name, s.fps, len(vehicles), len(ladder_boxes))
                 cv2.putText(ann_l, hud, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
@@ -222,8 +228,11 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
             # Track update
             tr = s.tracker.update(embs, bboxes, pc)
 
-            # Head visibility via pose (one bool per bbox, same order as bboxes/tr)
-            head_vis_list = get_head_visibility(pose_yolo, frame, bboxes)
+            # Pose — run once, get head visibility + body keypoints for zone check
+            head_vis_list, body_kpts_list = get_pose_results(pose_yolo, frame, bboxes)
+
+            # Fetch zones once per frame (not per person)
+            frame_zones = poller.get_zones(s.cam_id) if cfg["ZONE_INTRUSION"] else []
 
             # Per-person classification
             new_dets          = []
@@ -238,13 +247,29 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
                     "zone_intrusion": False, "sent": "none"
                 })
 
+                # Zone intrusion — check if any body keypoint is inside a drawn polygon.
+                # This is independent of other detections — helmet/crane/height always run.
+                zone_intrusion = False
+                if cfg["ZONE_INTRUSION"] and frame_zones:
+                    kpts = body_kpts_list[idx] if idx < len(body_kpts_list) else []
+                    if kpts:
+                        zone_intrusion = any(
+                            _point_in_any_zone(px, py, W, H, frame_zones)
+                            for px, py in kpts
+                        )
+                    else:
+                        # fallback: feet centre
+                        zone_intrusion = _point_in_any_zone(
+                            (x1 + x2) // 2, y2, W, H, frame_zones
+                        )
+
                 # Helmet classification (gated by per-camera config + geometric guards + pose)
                 if cfg["NO_HELMET"]:
                     hl, hconf = hc.classify(frame, x1, y1, x2, y2,
                                             prev_label=prev.get("helmet", "unknown"),
                                             head_visible=head_visible)
                 else:
-                    hl, hconf = prev.get("helmet", "unknown"), 0.0
+                    hl, hconf = "unknown", 0.0
 
                 # Vehicle proximity (CRANE)
                 zone = False
@@ -259,14 +284,6 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
                 at_height, height_src = False, "none"
                 if cfg["HEIGHT_HARNESS"]:
                     at_height, height_src = person_at_height(bbox, ladder_boxes, vehicles)
-
-                # Zone intrusion — person's feet inside a drawn polygon
-                zone_intrusion = False
-                if cfg["ZONE_INTRUSION"]:
-                    gx = (x1 + x2) // 2
-                    zones = poller.get_zones(s.cam_id)
-                    if zones:
-                        zone_intrusion = _point_in_any_zone(gx, y2, W, H, zones)
 
                 # State change → new dashboard POST
                 cur_key  = "%s_%s_%s_%s" % (hl, zone, at_height, zone_intrusion)
@@ -304,7 +321,7 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
                 spk.set_violations(s.cam_name, set())
 
             # Annotate + send to dashboard
-            ann = annotate(frame, tr, s.vstate, vehicles, ladder_boxes)
+            ann = annotate(frame, tr, s.vstate, vehicles, ladder_boxes, zones=frame_zones or None)
             if new_dets:
                 api.send_violation(ann, s.cam_id, len(bboxes), new_dets)
                 api.save_violation_image(ann, s.cam_name, new_dets)

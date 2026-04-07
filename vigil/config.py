@@ -23,34 +23,33 @@ CAMERA_IDS = [
 # ── RTSP streams ───────────────────────────────────────────────────────────────
 CAMERAS = [
     {"id_idx": 0, "url": "rtsp://admin:Autonex$2025@192.168.0.204:554/cam/realmonitor?channel=1&subtype=0", "name": "Cam-100"},
-    {"id_idx": 1, "url": "rtsp://admin:Autonex$2025@192.168.0.102:554/cam/realmonitor?channel=1&subtype=0", "name": "Cam-102"},
+    {"id_idx": 1, "url": "rtsp://admin:Autonex$2025@192.168.0.102:554/cam/realmonitor?channel=1&subtype=0", "name": "Cam-102", "single_view": True},
     # {"id_idx": 2, "url": "rtsp://admin:Autonex$2025@192.168.0.117:554/Streaming/Channels/101", "name": "Cam-117"},
 ]
 
 # ── Video file input (for testing) ─────────────────────────────────────────────
-CAMERAS = [
-    {"id_idx": 0, "url": "/home/autonex/Downloads/input_videos-20260403T064424Z-1-001/input_videos/D06_20260217085959.mp4", "name": "Cam-100"},
-    {"id_idx": 1, "url": "/home/autonex/Downloads/input_videos-20260403T064424Z-1-001/input_videos/D06_20260217094219.mp4", "name": "Cam-102"},
-]
+#CAMERAS = [
+#    {"id_idx": 0, "url": "/home/autonex/Downloads/input_videos-20260403T064424Z-1-001/input_videos/D06_20260217085959.mp4", "name": "Cam-100"},
+#    {"id_idx": 1, "url": "/home/autonex/Downloads/input_videos-20260403T064424Z-1-001/input_videos/D06_20260217094219.mp4", "name": "Cam-102"},
+#]
 
-# ── ESP32 Speaker (disabled — replaced by HTTP network speaker) ────────────────
-# ESP32_CAMERA_MAP = {
-#     "Cam-100": "192.168.0.62",
-#     "Cam-102": "192.168.0.62",
-# }
-# ESP32_PORT          = 5000
-# SOUND_MAP (ESP32)   = {"NO_HELMET": "PLAY:1", "CRANE": "PLAY:2", "HEIGHT_HARNESS": "PLAY:3"}
+# ── ESP32 Speaker (TCP socket) ─────────────────────────────────────────────────
+ESP32_CAMERA_MAP = {
+    "Cam-102": "192.168.0.201",
+}
+ESP32_PORT      = 5000
+ESP32_SOUND_MAP = {"NO_HELMET": "PLAY:1", "CRANE": "PLAY:2", "HEIGHT_HARNESS": "PLAY:3", "ZONE_INTRUSION": "PLAY:5"}
 
 # ── Network Speaker (HTTP API) ─────────────────────────────────────────────────
 SPEAKER_CAMERA_MAP = {
-    #"Cam-100": "192.168.0.101",
+    "Cam-100": "192.168.0.200",
 }
 SPEAKER_USER        = "admin"
-SPEAKER_PASS        = "admin"
+SPEAKER_PASS        = "SPK1@autonex2050"
 SPEAKER_VOLUME      = 1   # 0–15
-SOUND_MAP           = {"NO_HELMET": "0001.wav", "CRANE": "0002.wav", "HEIGHT_HARNESS": "0003.wav"}
-SOUND_PRIORITY      = ["NO_HELMET", "HEIGHT_HARNESS", "CRANE"]   # higher index = higher priority
-ALERT_CLIP_DURATION = 1   # seconds — speaker plays async; sleep paces clip playback
+SOUND_MAP           = {"NO_HELMET": "0001.wav", "CRANE": "0002.wav", "HEIGHT_HARNESS": "0003.wav", "ZONE_INTRUSION": "0005.wav"}
+SOUND_PRIORITY      = ["NO_HELMET", "HEIGHT_HARNESS", "CRANE", "ZONE_INTRUSION"]   # higher index = higher priority
+ALERT_CLIP_DURATION = 10   # seconds — speaker plays async; sleep paces clip playback
 
 # ── Detection thresholds ───────────────────────────────────────────────────────
 PERSON_CONF     = 0.40
@@ -91,16 +90,17 @@ SCENE_CHANGE_THRESH = 30
 HEARTBEAT_SEC    = 30
 SNAPSHOT_MAX_W   = 640
 SNAPSHOT_QUALITY = 60
-CONFIG_POLL_SEC  = 60
+CONFIG_POLL_SEC       = 60
+SNAPSHOT_FAST_POLL_SEC = 5   # interval for detecting snapshotRequested quickly
 
 # ── Ladder detection ───────────────────────────────────────────────────────────
-LADDER_CONF          = 0.70
-LADDER_MAX_AREA_FRAC = 0.10
+LADDER_CONF          = 0.07
+LADDER_MAX_AREA_FRAC = 0.50
 LADDER_CLASS         = 82
 
 # ── Pose model (head visibility check) ────────────────────────────────────────
 # Set to a yolov8n-pose.engine path once converted; leave empty to disable.
-POSE_MODEL_PATH    = "/home/autonex/Autonex_Vigil/models/yolov8n-pose.pt"
+POSE_MODEL_PATH    = "/home/autonex/Autonex_Vigil/models/yolov8n-pose.engine"
 POSE_KEYPOINT_CONF = 0.3   # min keypoint confidence to count as visible
 
 # ── Bbox widening (horizontal, person detections only) ─────────────────────────

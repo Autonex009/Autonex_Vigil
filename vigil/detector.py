@@ -115,26 +115,25 @@ def run_ladder(ladder_model, frame):
     return boxes
 
 
-def get_head_visibility(pose_model, frame, bboxes) -> list:
+def get_pose_results(pose_model, frame, bboxes) -> tuple:
     """
-    Run YOLOv8-pose and check if head keypoints are visible for each person bbox.
+    Run YOLOv8-pose ONCE and return both:
+      head_vis  — list[bool]: True if head is visible for each bbox
+      body_kpts — list[list[(x,y)]]: confident keypoint pixel coords per bbox
+                  (all 17 keypoints with conf >= POSE_KEYPOINT_CONF)
+                  Empty list if no pose match found → caller falls back to bbox geometry.
 
-    Returns a list of bool, one per entry in bboxes:
-      True  — face keypoints (nose/eyes/ears) detected (front-facing), OR both shoulders
-              detected (back-facing, head still in frame), OR no pose match found.
-      False — pose matched but neither face nor shoulders are confident → person
-              crouching/occluded, helmet classifier returns 'unknown' instead of 'no_helmet'.
-
-    If pose_model is None (not configured), returns [True] * len(bboxes).
+    If pose_model is None, returns ([True]*N, [[]]*N).
     """
+    n = len(bboxes)
     if pose_model is None or not bboxes:
-        return [True] * len(bboxes)
+        return [True] * n, [[] for _ in range(n)]
 
     results = pose_model(frame, verbose=False)
     if not results or results[0].keypoints is None or len(results[0].boxes) == 0:
-        return [True] * len(bboxes)
+        return [True] * n, [[] for _ in range(n)]
 
-    pose_boxes = results[0].boxes.xyxy.cpu().numpy()   # (N, 4)
+    pose_boxes = results[0].boxes.xyxy.cpu().numpy()      # (N, 4)
     pose_kpts  = results[0].keypoints.data.cpu().numpy()  # (N, 17, 3)
 
     def _iou(a, b):
@@ -146,19 +145,36 @@ def get_head_visibility(pose_model, frame, bboxes) -> list:
         union = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - inter
         return inter / (union + 1e-6)
 
-    result = []
+    head_vis  = []
+    body_kpts = []
+
     for bbox in bboxes:
-        best_iou  = 0.3   # minimum IOU to consider a pose detection as matching
-        head_vis  = True  # default: benefit of the doubt if no pose match
+        best_iou   = 0.3
+        h_vis      = False   # no pose match → head visibility unknown → helmet returns 'unknown'
+        kpt_coords = []
+
         for pi in range(len(pose_boxes)):
             iou = _iou(bbox, pose_boxes[pi])
             if iou > best_iou:
                 best_iou = iou
                 kpts = pose_kpts[pi]   # (17, 3): x, y, conf
-                # Head visible if: any face keypoint seen (front) OR both shoulders seen (back)
-                face_vis     = any(float(kpts[k][2]) >= POSE_KEYPOINT_CONF for k in _FACE_KPT)
-                shoulder_vis = all(float(kpts[k][2]) >= POSE_KEYPOINT_CONF for k in _SHOULDER_KPT)
-                head_vis     = face_vis or shoulder_vis
-        result.append(head_vis)
+                # Head visibility
+                face_vis = any(float(kpts[k][2]) >= POSE_KEYPOINT_CONF for k in _FACE_KPT)
+                h_vis    = face_vis
+                # All confident keypoints (for zone intrusion)
+                kpt_coords   = [
+                    (int(kpts[k][0]), int(kpts[k][1]))
+                    for k in range(17)
+                    if float(kpts[k][2]) >= POSE_KEYPOINT_CONF
+                ]
 
-    return result
+        head_vis.append(h_vis)
+        body_kpts.append(kpt_coords)
+
+    return head_vis, body_kpts
+
+
+def get_head_visibility(pose_model, frame, bboxes) -> list:
+    """Backwards-compatible wrapper — returns head_vis only."""
+    head_vis, _ = get_pose_results(pose_model, frame, bboxes)
+    return head_vis

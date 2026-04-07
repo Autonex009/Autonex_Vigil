@@ -2,3 +2,4 @@
 main/models/
 __pycache__/
 *.pyc
+violations/
