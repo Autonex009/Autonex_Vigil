@@ -61,33 +61,41 @@ def run_yolo(yolo_model, frame):
     return bboxes, vehicles
 
 
-def person_at_height(bbox, ladder_boxes, vehicles) -> tuple[bool, str]:
+def person_at_height(bbox, ladder_boxes, vehicles, body_kpts=None) -> tuple[bool, str]:
     """
     Returns (True, source) if person is at elevation, (False, "none") otherwise.
 
-    Two checks (from test_detect.py):
-      1. Ladder — person bbox has horizontal overlap with a ladder AND overlaps
-         the top 50% of that ladder (y1 < ladder_midpoint AND y2 > ly1).
-      2. Vehicle top — person has horizontal overlap with a vehicle AND their
-         feet (y2) are within the top 50% of that vehicle bbox.
+    Uses pose keypoints when available: flags if ANY keypoint has horizontal
+    overlap with the ladder/vehicle AND falls within the top 30% of that bbox
+    (y < top_edge + height * 0.3).
 
-    The old elevation-ratio check (foot_y / bbox_height) is intentionally
-    excluded — it produced too many false positives on CCTV footage.
+    Falls back to bbox geometry when no keypoints are available.
     """
     x1, y1, x2, y2 = bbox
 
     for (lx1, ly1, lx2, ly2, _) in ladder_boxes:
         if x2 < lx1 or x1 > lx2:              # no horizontal overlap
             continue
-        ladder_mid = (ly1 + ly2) / 2
-        if y1 < ladder_mid and y2 > ly1:       # person overlaps top 50% of ladder
-            return True, "ladder"
+        ladder_top30 = ly1 + (ly2 - ly1) * 0.3
+        if body_kpts:
+            if any(lx1 <= kx <= lx2 and ky < ladder_top30 for kx, ky in body_kpts):
+                return True, "ladder"
+        else:
+            # fallback: person bbox overlaps top 30% of ladder
+            if y1 < ladder_top30 and y2 > ly1:
+                return True, "ladder"
 
     for (vc, vx1, vy1, vx2, vy2) in vehicles:
         if x2 < vx1 or x1 > vx2:              # no horizontal overlap
             continue
-        if y2 < vy1 + (vy2 - vy1) * 0.5:     # feet within top half of vehicle
-            return True, "vehicle_top"
+        vehicle_top30 = vy1 + (vy2 - vy1) * 0.3
+        if body_kpts:
+            if any(vx1 <= kx <= vx2 and ky < vehicle_top30 for kx, ky in body_kpts):
+                return True, "vehicle_top"
+        else:
+            # fallback: feet within top 30% of vehicle
+            if y2 < vehicle_top30:
+                return True, "vehicle_top"
 
     return False, "none"
 

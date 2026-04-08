@@ -67,7 +67,7 @@ def main():
     cams = []
     for cam in CAMERAS:
         for i in range(args.multiply):
-            sfx = "" if args.multiply == 1 else "-%d" % (i + 1)
+            sfx = "" if i == 0 else "-%d" % (i + 1)
             cams.append({
                 "id_idx": cam["id_idx"],
                 "url":    cam["url"],

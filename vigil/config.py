@@ -22,7 +22,7 @@ CAMERA_IDS = [
 
 # ── RTSP streams ───────────────────────────────────────────────────────────────
 CAMERAS = [
-    {"id_idx": 0, "url": "rtsp://admin:Autonex$2025@192.168.0.204:554/cam/realmonitor?channel=1&subtype=0", "name": "Cam-100"},
+    {"id_idx": 0, "url": "rtsp://admin:Autonex$2025@192.168.0.206:554/cam/realmonitor?channel=1&subtype=0", "name": "Cam-100"},
     {"id_idx": 1, "url": "rtsp://admin:Autonex$2025@192.168.0.102:554/cam/realmonitor?channel=1&subtype=0", "name": "Cam-102", "single_view": True},
     # {"id_idx": 2, "url": "rtsp://admin:Autonex$2025@192.168.0.117:554/Streaming/Channels/101", "name": "Cam-117"},
 ]
@@ -38,7 +38,7 @@ ESP32_CAMERA_MAP = {
     "Cam-102": "192.168.0.201",
 }
 ESP32_PORT      = 5000
-ESP32_SOUND_MAP = {"NO_HELMET": "PLAY:1", "CRANE": "PLAY:2", "HEIGHT_HARNESS": "PLAY:3", "ZONE_INTRUSION": "PLAY:5"}
+ESP32_SOUND_MAP = {"NO_HELMET": "PLAY:1", "CRANE": "PLAY:2", "NO_HELMET_NEAR_CRANE": "PLAY:2", "HEIGHT_HARNESS": "PLAY:3", "ZONE_INTRUSION": "PLAY:5"}
 
 # ── Network Speaker (HTTP API) ─────────────────────────────────────────────────
 SPEAKER_CAMERA_MAP = {
@@ -47,8 +47,8 @@ SPEAKER_CAMERA_MAP = {
 SPEAKER_USER        = "admin"
 SPEAKER_PASS        = "SPK1@autonex2050"
 SPEAKER_VOLUME      = 1   # 0–15
-SOUND_MAP           = {"NO_HELMET": "0001.wav", "CRANE": "0002.wav", "HEIGHT_HARNESS": "0003.wav", "ZONE_INTRUSION": "0005.wav"}
-SOUND_PRIORITY      = ["NO_HELMET", "HEIGHT_HARNESS", "CRANE", "ZONE_INTRUSION"]   # higher index = higher priority
+SOUND_MAP           = {"NO_HELMET": "0001.wav", "CRANE": "0002.wav", "NO_HELMET_NEAR_CRANE": "0002.wav", "HEIGHT_HARNESS": "0003.wav", "ZONE_INTRUSION": "0005.wav"}
+SOUND_PRIORITY      = ["NO_HELMET", "HEIGHT_HARNESS", "CRANE", "NO_HELMET_NEAR_CRANE", "ZONE_INTRUSION"]   # higher index = higher priority
 ALERT_CLIP_DURATION = 10   # seconds — speaker plays async; sleep paces clip playback
 
 # ── Detection thresholds ───────────────────────────────────────────────────────
@@ -87,15 +87,16 @@ PAN_STOP_FRAMES     = 3
 SCENE_CHANGE_THRESH = 30
 
 # ── Processing / API ───────────────────────────────────────────────────────────
+PEOPLE_PROCESS_INTERVAL = 3.0   # seconds between inference frames when people are present
 HEARTBEAT_SEC    = 30
 SNAPSHOT_MAX_W   = 640
 SNAPSHOT_QUALITY = 60
-CONFIG_POLL_SEC       = 60
+CONFIG_POLL_SEC       = 10
 SNAPSHOT_FAST_POLL_SEC = 5   # interval for detecting snapshotRequested quickly
 
 # ── Ladder detection ───────────────────────────────────────────────────────────
-LADDER_CONF          = 0.07
-LADDER_MAX_AREA_FRAC = 0.50
+LADDER_CONF          = 0.5
+LADDER_MAX_AREA_FRAC = 0.70
 LADDER_CLASS         = 82
 
 # ── Pose model (head visibility check) ────────────────────────────────────────

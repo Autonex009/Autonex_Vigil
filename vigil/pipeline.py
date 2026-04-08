@@ -17,7 +17,7 @@ from ultralytics import YOLO
 from .config import (
     YOLO_MODEL_PATH, LADDER_MODEL_PATH, POSE_MODEL_PATH,
     CAMERA_IDS,
-    HEARTBEAT_SEC, SAFETY_MARGIN,
+    HEARTBEAT_SEC, SAFETY_MARGIN, PEOPLE_PROCESS_INTERVAL,
 )
 from .grabber      import FrameGrabber
 from .tracker      import FeatureExtractor, HybridTracker
@@ -44,7 +44,7 @@ class CamState:
         self.vstate: dict = {}   # tid -> {helmet, crane, at_height, sent}
         self.ladder_active   = False
         self.has_people      = False
-        self.skip_ctr        = 0
+        self.last_processed  = 0.0
         self.frame_count     = 0
         self.violations_sent = 0
         self.snap_ordinal    = 1   # increments each time camera pans to a new scene
@@ -137,12 +137,19 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
             s.frame_count += 1
             s.tick_fps()
 
-            # Adaptive FPS skip — process every 3rd frame when people are present
+            # Adaptive throttle — when people present, process at most 1 frame per 3 seconds
+            # Always push to MJPEG so the stream doesn't freeze during throttle
             if s.has_people:
-                s.skip_ctr += 1
-                if s.skip_ctr < 3:
+                now = time.time()
+                if now - s.last_processed < PEOPLE_PROCESS_INTERVAL:
+                    mjpeg.update(s.cam_name, cv2.resize(frame, (640, 480)))
+                    if display:
+                        cv2.imshow(s.cam_name, cv2.resize(frame, (640, 480)))
+                        if cv2.waitKey(1) & 0xFF == ord('q'):
+                            raise KeyboardInterrupt
+                    time.sleep(0.05)
                     continue
-                s.skip_ctr = 0
+                s.last_processed = now
 
             pc += 1
             H, W = frame.shape[:2]
@@ -283,7 +290,8 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
                 # Height detection — ladder overlap or person on top of vehicle
                 at_height, height_src = False, "none"
                 if cfg["HEIGHT_HARNESS"]:
-                    at_height, height_src = person_at_height(bbox, ladder_boxes, vehicles)
+                    kpts = body_kpts_list[idx] if idx < len(body_kpts_list) else []
+                    at_height, height_src = person_at_height(bbox, ladder_boxes, vehicles, body_kpts=kpts)
 
                 # State change → new dashboard POST
                 cur_key  = "%s_%s_%s_%s" % (hl, zone, at_height, zone_intrusion)
@@ -293,6 +301,8 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
                     if hl == "no_helmet":
                         sev = "CRITICAL" if zone else "STANDARD"
                         new_dets.append({"type": "NO_HELMET", "severity": sev, "boxId": tid})
+                    if hl == "no_helmet" and zone:
+                        new_dets.append({"type": "NO_HELMET_NEAR_CRANE", "severity": "CRITICAL", "boxId": tid})
                     if zone:
                         new_dets.append({"type": "CRANE", "severity": "CRITICAL", "boxId": tid})
                     if at_height:
@@ -307,6 +317,8 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
 
                 if hl == "no_helmet":
                     active_violations.add("NO_HELMET"); any_viol = True
+                if hl == "no_helmet" and zone:
+                    active_violations.add("NO_HELMET_NEAR_CRANE"); any_viol = True
                 if zone:
                     active_violations.add("CRANE"); any_viol = True
                 if at_height:
