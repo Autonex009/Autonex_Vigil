@@ -1,8 +1,19 @@
-"""RTSP frame grabber — runs a background thread per camera."""
+"""RTSP frame grabber — runs a background thread per camera.
+
+Uses cap.grab() (fast — reads compressed packet, no decode) in a tight loop
+to keep the RTSP connection alive and the network buffer drained, then calls
+cap.retrieve() (actual BGR decode) only every `grab_interval` grabs.
+
+This keeps the connection healthy at full stream FPS while reducing
+GPU/CPU decode bandwidth to GRABBER_DECODE_FPS (default 2 fps).
+For 12 cameras at 30fps: 360 decoded frames/sec → 24 decoded frames/sec.
+"""
 import time
 import threading
 import logging
 import cv2
+
+from .config import GRABBER_DECODE_FPS
 
 log = logging.getLogger("pipeline")
 
@@ -36,8 +47,11 @@ class FrameGrabber:
         self._running = False
 
     def _loop(self):
-        cap          = None
-        fail_streak  = 0
+        cap           = None
+        fail_streak   = 0
+        grab_count    = 0
+        grab_interval = max(1, int(round(30.0 / GRABBER_DECODE_FPS)))  # default before connect
+
         while self._running:
             if cap is None or not cap.isOpened():
                 if cap:
@@ -49,13 +63,27 @@ class FrameGrabber:
                     time.sleep(3 if fail_streak <= 3 else 30)
                     continue
                 fail_streak = 0
-            ret, frame = cap.read()
-            if ret:
-                with self._lock:
-                    self._frame = frame
-            else:
+                grab_count  = 0
+                # Query actual stream FPS to set grab_interval correctly
+                stream_fps = cap.get(cv2.CAP_PROP_FPS)
+                if stream_fps <= 0 or stream_fps > 120:
+                    stream_fps = 30.0
+                grab_interval = max(1, int(round(stream_fps / GRABBER_DECODE_FPS)))
+                log.info("[%s] stream=%.0ffps  decode every %d grabs → %.1f fps decoded",
+                         self.name, stream_fps, grab_interval, stream_fps / grab_interval)
+
+            # Fast grab — reads compressed RTP packet, no BGR decode, no RAM transfer
+            ret = cap.grab()
+            if not ret:
                 cap.release()
                 cap = None
                 time.sleep(1)
-        if cap:
-            cap.release()
+                continue
+
+            grab_count += 1
+            if grab_count >= grab_interval:
+                grab_count = 0
+                ok, frame = cap.retrieve()   # decode to BGR only here
+                if ok:
+                    with self._lock:
+                        self._frame = frame

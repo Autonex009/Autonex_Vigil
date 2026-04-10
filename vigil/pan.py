@@ -1,4 +1,5 @@
 """Pan / scene-change detector for PTZ cameras."""
+import time
 import cv2
 import numpy as np
 
@@ -54,3 +55,47 @@ class PanDetector:
 
         self.prev = g
         return st
+
+
+class PtzTimer:
+    """Timer-based PTZ scene controller — drop-in replacement for PanDetector
+    when the camera follows a fixed dwell/pan cycle.
+
+    Set per-camera in CAMERAS config:
+        {"id_idx": 0, "url": "...", "name": "Cam-PTZ",
+         "ptz": {"dwell": 15, "pan": 3}}
+
+    Return values match PanDetector's API (pipeline.py checks the same strings):
+        "tracking"  — dwelling normally, inference runs
+        "panning"   — camera in transit, skip inference
+        "pan_new"   — first call after arriving at new scene (wipe tracks once)
+
+    To switch back to pixel-diff pan detection: remove the "ptz" key from the
+    camera's entry in CAMERAS — pipeline.py will instantiate PanDetector instead.
+    """
+
+    def __init__(self, dwell: float, pan: float):
+        self.dwell      = dwell   # seconds at each position
+        self.pan        = pan     # seconds in transit
+        self._t0        = time.time()
+        self._panning   = False   # False = dwelling, True = in transit
+        self._new_scene = False   # True for exactly one update() call after arriving
+
+    def update(self, _frame=None) -> str:
+        # Announce new scene exactly once after each arrival
+        if self._new_scene:
+            self._new_scene = False
+            return "pan_new"
+
+        elapsed = time.time() - self._t0
+        if not self._panning:
+            if elapsed >= self.dwell:
+                self._panning = True
+                self._t0      = time.time()
+            return "tracking"
+        else:
+            if elapsed >= self.pan:
+                self._panning   = False
+                self._new_scene = True
+                self._t0        = time.time()
+            return "panning"

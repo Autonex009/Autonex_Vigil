@@ -158,7 +158,7 @@ def get_pose_results(pose_model, frame, bboxes) -> tuple:
 
     for bbox in bboxes:
         best_iou   = 0.3
-        h_vis      = False   # no pose match → head visibility unknown → helmet returns 'unknown'
+        h_vis      = True    # no pose match → benefit of the doubt; geometric guards in helmet.py still filter clipped/tiny persons
         kpt_coords = []
 
         for pi in range(len(pose_boxes)):

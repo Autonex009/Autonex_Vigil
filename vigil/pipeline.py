@@ -17,13 +17,13 @@ from ultralytics import YOLO
 from .config import (
     YOLO_MODEL_PATH, LADDER_MODEL_PATH, POSE_MODEL_PATH,
     CAMERA_IDS,
-    HEARTBEAT_SEC, SAFETY_MARGIN, PEOPLE_PROCESS_INTERVAL,
+    HEARTBEAT_SEC, SAFETY_MARGIN, PEOPLE_PROCESS_INTERVAL, NOPEOPLE_PROCESS_INTERVAL,
 )
 from .grabber      import FrameGrabber
 from .tracker      import FeatureExtractor, HybridTracker
 from .helmet       import HelmetClassifier
 from .detector     import run_yolo, run_ladder, person_at_height, get_pose_results
-from .pan          import PanDetector
+from .pan          import PanDetector, PtzTimer
 from .speaker      import SpeakerManager
 from .annotate     import annotate
 from .config_poller import CameraConfigPoller
@@ -35,12 +35,16 @@ log = logging.getLogger("pipeline")
 # ── per-camera state ──────────────────────────────────────────────────────────
 
 class CamState:
-    def __init__(self, cam_id: str, cam_name: str, single_view: bool = False):
+    def __init__(self, cam_id: str, cam_name: str, single_view: bool = False, ptz: dict = None):
         self.cam_id      = cam_id
         self.cam_name    = cam_name
         self.single_view = single_view   # if True, snap_ordinal never increments
         self.tracker  = HybridTracker()
-        self.pan      = PanDetector()
+        # Switch: "ptz" key in camera config → fixed timer; absent → pixel-diff detector
+        if ptz:
+            self.pan = PtzTimer(dwell=ptz["dwell"], pan=ptz["pan"])
+        else:
+            self.pan = PanDetector()
         self.vstate: dict = {}   # tid -> {helmet, crane, at_height, sent}
         self.ladder_active   = False
         self.has_people      = False
@@ -49,6 +53,7 @@ class CamState:
         self.violations_sent = 0
         self.snap_ordinal    = 1   # increments each time camera pans to a new scene
         self.viol_clear_ctr  = 0   # consecutive frames with no violation before stopping speaker
+        self.last_ann        = None  # last annotated frame — replayed during throttle for smooth demo
         self._ft = time.time(); self._fn = 0; self.fps = 0.0
 
     def tick_fps(self):
@@ -119,7 +124,9 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
         g.start()
         grabbers.append(g)
         cid = CAMERA_IDS[c["id_idx"]] if c["id_idx"] < len(CAMERA_IDS) else "cam-%d" % c["id_idx"]
-        states.append(CamState(cid, c["name"], single_view=c.get("single_view", False)))
+        states.append(CamState(cid, c["name"],
+                               single_view=c.get("single_view", False),
+                               ptz=c.get("ptz")))
 
     # MJPEG server for this process
     mjpeg.start(port=mjpeg_port)
@@ -134,44 +141,20 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
             frame = g.get_frame()
             if frame is None:
                 continue
-            s.frame_count += 1
-            s.tick_fps()
 
-            # Adaptive throttle — when people present, process at most 1 frame per 3 seconds
-            # Always push to MJPEG so the stream doesn't freeze during throttle
-            if s.has_people:
-                now = time.time()
-                if now - s.last_processed < PEOPLE_PROCESS_INTERVAL:
-                    mjpeg.update(s.cam_name, cv2.resize(frame, (640, 480)))
-                    if display:
-                        cv2.imshow(s.cam_name, cv2.resize(frame, (640, 480)))
-                        if cv2.waitKey(1) & 0xFF == ord('q'):
-                            raise KeyboardInterrupt
-                    time.sleep(0.05)
-                    continue
-                s.last_processed = now
-
-            pc += 1
-            H, W = frame.shape[:2]
-
-            # Per-camera detection config from dashboard
-            cfg = poller.get(s.cam_id)
-
-            # Snapshot request — dashboard wants current frame for zone drawing
-            if poller.pop_snapshot_request(s.cam_id):
-                existing_zones = poller.get_zones(s.cam_id)
-                snap_frame = annotate(frame, [], {}, [], zones=existing_zones or None)
-                api.send_snapshots([{
-                    "cameraId": s.cam_id,
-                    "views": [{"ordinal": s.snap_ordinal,
-                               "snapshot": api._frame_to_b64(snap_frame)}],
-                }])
-                log.info("[%s] Snapshot sent (ordinal=%d, dashboard request)",
-                         s.cam_name, s.snap_ordinal)
-
-            # Pan detection
+            # Pan detection — MUST run on every grabbed frame at full FPS.
+            # Running it only on throttled frames (every 3 s) caused false
+            # pan triggers: a person walking in the zone creates a mean pixel
+            # diff > PAN_THRESHOLD across a 3-second frame gap, locking the
+            # pipeline in "panning" state and killing all detection.
             ps = s.pan.update(frame)
             if ps == "panning":
+                mjpeg.update(s.cam_name, cv2.resize(frame, (640, 480)))
+                if display:
+                    cv2.imshow(s.cam_name, cv2.resize(frame, (640, 480)))
+                    if cv2.waitKey(1) & 0xFF == ord('q'):
+                        raise KeyboardInterrupt
+                time.sleep(0.02)
                 continue
             if ps == "pan_new":
                 s.tracker.tracks.clear()
@@ -195,6 +178,49 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
             elif ps == "pan_same":
                 for t in s.tracker.tracks:
                     s.tracker.tracks[t]["age"] = 0
+
+            s.frame_count += 1
+            s.tick_fps()
+
+            # Adaptive throttle
+            #   people present : 1 inference per PEOPLE_PROCESS_INTERVAL   (3 s)
+            #   scene empty    : 1 inference per NOPEOPLE_PROCESS_INTERVAL  (1 s)
+            now     = time.time()
+            elapsed = now - s.last_processed
+            if s.has_people:
+                if elapsed < PEOPLE_PROCESS_INTERVAL:
+                    # Replay last annotated frame so boxes stay visible between ticks
+                    disp = s.last_ann if s.last_ann is not None else cv2.resize(frame, (640, 480))
+                    mjpeg.update(s.cam_name, disp)
+                    if display:
+                        cv2.imshow(s.cam_name, disp)
+                        if cv2.waitKey(1) & 0xFF == ord('q'):
+                            raise KeyboardInterrupt
+                    time.sleep(0.05)
+                    continue
+            else:
+                if elapsed < NOPEOPLE_PROCESS_INTERVAL:
+                    time.sleep(0.05)
+                    continue
+            s.last_processed = now
+
+            pc += 1
+            H, W = frame.shape[:2]
+
+            # Per-camera detection config from dashboard
+            cfg = poller.get(s.cam_id)
+
+            # Snapshot request — dashboard wants current frame for zone drawing
+            if poller.pop_snapshot_request(s.cam_id):
+                existing_zones = poller.get_zones(s.cam_id)
+                snap_frame = annotate(frame, [], {}, [], zones=existing_zones or None)
+                api.send_snapshots([{
+                    "cameraId": s.cam_id,
+                    "views": [{"ordinal": s.snap_ordinal,
+                               "snapshot": api._frame_to_b64(snap_frame)}],
+                }])
+                log.info("[%s] Snapshot sent (ordinal=%d, dashboard request)",
+                         s.cam_name, s.snap_ordinal)
 
             # YOLO — person + vehicle detection
             bboxes, vehicles = run_yolo(yolo, frame)
@@ -251,7 +277,7 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
                 head_visible    = head_vis_list[idx] if idx < len(head_vis_list) else True
                 prev = s.vstate.get(tid, {
                     "helmet": "unknown", "crane": False, "at_height": False,
-                    "zone_intrusion": False, "sent": "none"
+                    "zone_intrusion": False,
                 })
 
                 # Zone intrusion — check if any body keypoint is inside a drawn polygon.
@@ -293,27 +319,34 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
                     kpts = body_kpts_list[idx] if idx < len(body_kpts_list) else []
                     at_height, height_src = person_at_height(bbox, ladder_boxes, vehicles, body_kpts=kpts)
 
-                # State change → new dashboard POST
-                cur_key  = "%s_%s_%s_%s" % (hl, zone, at_height, zone_intrusion)
-                prev_key = prev.get("sent", "none")
+                # Per-violation rising-edge detection → only send to dashboard when a
+                # violation newly appears (False→True / non-violation→violation).
+                # Previously a combined cur_key caused every fluctuation of any single
+                # field (e.g. hl flickering "no_helmet"↔"unknown") to re-send ALL
+                # currently active violations, flooding the dashboard.
+                prev_helmet       = prev.get("helmet", "unknown")
+                prev_crane        = prev.get("crane", False)
+                prev_at_height    = prev.get("at_height", False)
+                prev_zone         = prev.get("zone_intrusion", False)
 
-                if cur_key != prev_key:
-                    if hl == "no_helmet":
-                        sev = "CRITICAL" if zone else "STANDARD"
-                        new_dets.append({"type": "NO_HELMET", "severity": sev, "boxId": tid})
-                    if hl == "no_helmet" and zone:
-                        new_dets.append({"type": "NO_HELMET_NEAR_CRANE", "severity": "CRITICAL", "boxId": tid})
-                    if zone:
-                        new_dets.append({"type": "CRANE", "severity": "CRITICAL", "boxId": tid})
-                    if at_height:
-                        new_dets.append({"type": "HEIGHT_HARNESS", "severity": "STANDARD", "boxId": tid})
-                    if zone_intrusion:
-                        new_dets.append({"type": "ZONE_INTRUSION", "severity": "CRITICAL", "boxId": tid})
+                if hl == "no_helmet" and prev_helmet != "no_helmet":
+                    sev = "CRITICAL" if zone else "STANDARD"
+                    new_dets.append({"type": "NO_HELMET", "severity": sev, "boxId": tid})
+                if hl == "no_helmet" and zone and not (prev_helmet == "no_helmet" and prev_crane):
+                    new_dets.append({"type": "NO_HELMET_NEAR_CRANE", "severity": "CRITICAL", "boxId": tid})
+                if zone and not prev_crane:
+                    new_dets.append({"type": "CRANE", "severity": "CRITICAL", "boxId": tid})
+                if at_height and not prev_at_height:
+                    new_dets.append({"type": "HEIGHT_HARNESS", "severity": "STANDARD", "boxId": tid})
+                if zone_intrusion and not prev_zone:
+                    new_dets.append({"type": "ZONE_INTRUSION", "severity": "CRITICAL", "boxId": tid})
+
+                if new_dets:
                     log.info("[%s] ID:%d → helmet=%s crane=%s height=%s[%s] zone=%s",
                              s.cam_name, tid, hl, zone, at_height, height_src, zone_intrusion)
 
                 s.vstate[tid] = {"helmet": hl, "crane": zone, "at_height": at_height,
-                                 "zone_intrusion": zone_intrusion, "sent": cur_key}
+                                 "zone_intrusion": zone_intrusion}
 
                 if hl == "no_helmet":
                     active_violations.add("NO_HELMET"); any_viol = True
@@ -348,7 +381,8 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
             hud = "%s|FPS:%.1f|P:%d|V:%d|L:%d" % (
                 s.cam_name, s.fps, len(bboxes), len(vehicles), len(ladder_boxes))
             cv2.putText(ann, hud, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
-            mjpeg.update(s.cam_name, cv2.resize(ann, (640, 480)))
+            s.last_ann = cv2.resize(ann, (640, 480))
+            mjpeg.update(s.cam_name, s.last_ann)
 
             if display:
                 cv2.imshow(s.cam_name, cv2.resize(ann, (640, 480)))

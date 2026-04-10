@@ -23,19 +23,31 @@ CAMERA_IDS = [
 # ── RTSP streams ───────────────────────────────────────────────────────────────
 CAMERAS = [
     {"id_idx": 0, "url": "rtsp://admin:Autonex$2025@192.168.0.206:554/cam/realmonitor?channel=1&subtype=0", "name": "Cam-100"},
-    {"id_idx": 1, "url": "rtsp://admin:Autonex$2025@192.168.0.102:554/cam/realmonitor?channel=1&subtype=0", "name": "Cam-102", "single_view": True},
-    # {"id_idx": 2, "url": "rtsp://admin:Autonex$2025@192.168.0.117:554/Streaming/Channels/101", "name": "Cam-117"},
+    {"id_idx": 1, "url": "rtsp://admin:Autonex$2025@192.168.0.102:554/cam/realmonitor?channel=1&subtype=0", "name": "Cam-102"},
+#    {"id_idx": 2, "url": "rtsp://admin:Autonex$2025@192.168.0.117:554/Streaming/Channels/101", "name": "Cam-117"},
 ]
 
-# ── Video file input (for testing) ─────────────────────────────────────────────
-#CAMERAS = [
-#    {"id_idx": 0, "url": "/home/autonex/Downloads/input_videos-20260403T064424Z-1-001/input_videos/D06_20260217085959.mp4", "name": "Cam-100"},
-#    {"id_idx": 1, "url": "/home/autonex/Downloads/input_videos-20260403T064424Z-1-001/input_videos/D06_20260217094219.mp4", "name": "Cam-102"},
-#]
+# # ── Video file input — 12-stream stress test ───────────────────────────────────
+# _V1 = "/home/autonex/Downloads/input_videos-20260403T064424Z-1-001/input_videos/D06_20260217085959.mp4"
+# _V2 = "/home/autonex/Downloads/input_videos-20260403T064424Z-1-001/input_videos/D06_20260217094219.mp4"
+# CAMERAS = [
+#     {"id_idx": 0, "url": _V1, "name": "Cam-01"},
+#     {"id_idx": 0, "url": _V2, "name": "Cam-02"},
+#     {"id_idx": 0, "url": _V1, "name": "Cam-03"},
+#     {"id_idx": 0, "url": _V2, "name": "Cam-04"},
+#     {"id_idx": 0, "url": _V1, "name": "Cam-05"},
+#     {"id_idx": 0, "url": _V2, "name": "Cam-06"},
+#     {"id_idx": 0, "url": _V1, "name": "Cam-07"},
+#     {"id_idx": 0, "url": _V2, "name": "Cam-08"},
+#     {"id_idx": 0, "url": _V1, "name": "Cam-09"},
+#     {"id_idx": 0, "url": _V2, "name": "Cam-10"},
+#     {"id_idx": 0, "url": _V1, "name": "Cam-11"},
+#     {"id_idx": 0, "url": _V2, "name": "Cam-12"},
+# ]
 
 # ── ESP32 Speaker (TCP socket) ─────────────────────────────────────────────────
 ESP32_CAMERA_MAP = {
-    "Cam-102": "192.168.0.201",
+    "Cam-100": "192.168.0.201",
 }
 ESP32_PORT      = 5000
 ESP32_SOUND_MAP = {"NO_HELMET": "PLAY:1", "CRANE": "PLAY:2", "NO_HELMET_NEAR_CRANE": "PLAY:2", "HEIGHT_HARNESS": "PLAY:3", "ZONE_INTRUSION": "PLAY:5"}
@@ -87,7 +99,9 @@ PAN_STOP_FRAMES     = 3
 SCENE_CHANGE_THRESH = 30
 
 # ── Processing / API ───────────────────────────────────────────────────────────
-PEOPLE_PROCESS_INTERVAL = 3.0   # seconds between inference frames when people are present
+PEOPLE_PROCESS_INTERVAL   = 3.0   # seconds between inference frames when people are present
+NOPEOPLE_PROCESS_INTERVAL = 1.0   # seconds between inference frames when scene is empty
+GRABBER_DECODE_FPS        = 2.0   # BGR decodes per second per camera (grab runs at full stream FPS)
 HEARTBEAT_SEC    = 30
 SNAPSHOT_MAX_W   = 640
 SNAPSHOT_QUALITY = 60
