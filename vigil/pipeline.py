@@ -185,23 +185,22 @@ def run(cam_configs: list[dict], display: bool = False, mjpeg_port: int = 8080):
             # Adaptive throttle
             #   people present : 1 inference per PEOPLE_PROCESS_INTERVAL   (3 s)
             #   scene empty    : 1 inference per NOPEOPLE_PROCESS_INTERVAL  (1 s)
-            now     = time.time()
-            elapsed = now - s.last_processed
-            if s.has_people:
-                if elapsed < PEOPLE_PROCESS_INTERVAL:
-                    # Replay last annotated frame so boxes stay visible between ticks
+            # Sleep for exactly the remaining time until next inference is due —
+            # avoids spinning get_frame() repeatedly when there's nothing to do.
+            now      = time.time()
+            elapsed  = now - s.last_processed
+            interval = PEOPLE_PROCESS_INTERVAL if s.has_people else NOPEOPLE_PROCESS_INTERVAL
+            remaining = interval - elapsed
+            if remaining > 0:
+                if s.has_people:
                     disp = s.last_ann if s.last_ann is not None else cv2.resize(frame, (640, 480))
                     mjpeg.update(s.cam_name, disp)
                     if display:
                         cv2.imshow(s.cam_name, disp)
                         if cv2.waitKey(1) & 0xFF == ord('q'):
                             raise KeyboardInterrupt
-                    time.sleep(0.05)
-                    continue
-            else:
-                if elapsed < NOPEOPLE_PROCESS_INTERVAL:
-                    time.sleep(0.05)
-                    continue
+                time.sleep(remaining)
+                continue
             s.last_processed = now
 
             pc += 1
